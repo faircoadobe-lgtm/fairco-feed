@@ -1,4 +1,5 @@
 import csv
+import datetime
 import html
 import json
 import os
@@ -8,7 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import requests
 import urllib3.util.connection as urllib3_cn
@@ -32,16 +33,39 @@ urllib3_cn.allowed_gai_family = allowed_gai_family
 BASE_URL = "https://www.faircointl.com"
 API_URL = f"{BASE_URL}/ProductsApi.ashx"
 
-RULES_EXCEL = "Fairco Brands.xlsx"           # Sheet 1: 'all' brands | Sheet 2: selected product codes
-CUSTOM_SEO_EXCEL = "Fairco_Custom_SEO.xlsx"  # Optional Layer 2 SEO overrides (Code, Custom_Title, Custom_Description)
-CACHE_FILE = "pid_cache.json"                # Permanent PID -> item_code cache
-OUTPUT_CSV = "fairco_google_meta_feed.csv"   # Final cleaned, filtered & SEO-optimized feed
+RULES_EXCEL = "Fairco Brands.xlsx"                # Sheet 1: 'all' brands | Sheet 2: selected product codes
+CUSTOM_SEO_EXCEL = "Fairco_Custom_SEO.xlsx"       # Optional Layer 2 SEO overrides (Code, Custom_Title, Custom_Description)
+CACHE_FILE = "pid_cache.json"                     # Permanent PID -> item_code cache
+IMAGE_CACHE_FILE = "image_cache.json"             # Permanent PID -> verified image URL cache
+OUTPUT_CSV = "fairco_google_meta_feed.csv"        # Final cleaned, filtered & SEO-optimized feed
+SKIPPED_IMAGES_CSV = "skipped_missing_images.csv" # Log of products excluded due to 404 or placeholder images
 
-PAGE_SIZE = 200          # Number of products per API batch
-MAX_WORKERS = 6          # Concurrent threads for fetching missing item_codes
-SAVE_EVERY = 100         # Auto-save cache every N newly fetched products
-CONNECT_TIMEOUT = 30     # Seconds to wait for initial TCP connection
-READ_TIMEOUT = 60        # Seconds to wait for server response body
+# Image Verification & Cloudflare CDN (wsrv.nl) Settings
+USE_IMAGE_CDN = True             # Route verified URLs through wsrv.nl to avoid IIS crawl-burst throttling
+THUMBNAIL_FALLBACK_SIZE = 800    # Pad/upscale Thumbnail fallbacks to 800x800 white-bg (>= 500x500 GMC 2027 rule)
+IMAGE_WORKERS = 12               # Concurrent threads for lightweight HEAD image verification
+MISSING_RECHECK_DAYS = 1         # Re-check previously missing images after N days
+FALLBACK_RECHECK_DAYS = 7        # Re-check Thumbnail fallbacks after N days in case higher-res becomes available
+
+# Placeholder and non-product image patterns to always reject
+INVALID_IMAGE_PATTERNS = (
+    "noimage",
+    "no_image",
+    "notavailable",
+    "outofstock",
+    "placeholder",
+    "comingsoon",
+    "/features/",
+    "/logo",
+    "/icon",
+)
+
+PAGE_SIZE = 200                  # Number of products per API batch
+MAX_WORKERS = 6                  # Concurrent threads for fetching missing item_codes
+SAVE_EVERY = 100                 # Auto-save caches every N newly processed products
+CONNECT_TIMEOUT = 30             # Seconds to wait for initial TCP connection
+READ_TIMEOUT = 60                # Seconds to wait for server response body
+IMAGE_HEAD_TIMEOUT = 15          # Seconds to wait for lightweight image HEAD check
 
 API_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -63,6 +87,10 @@ CSV_COLUMNS = [
     "id", "title", "description", "link", "image_link",
     "availability", "price", "sale_price", "condition",
     "brand", "mpn", "product_type"
+]
+
+SKIPPED_IMAGES_COLUMNS = [
+    "pid", "item_code", "mpn", "brand", "title", "raw_img_src", "link"
 ]
 
 # Brands NOT prepended to product titles (internal/factory codes)
@@ -122,6 +150,7 @@ CATEGORY_SYNONYMS = {
 }
 
 cache_lock = Lock()
+image_cache_lock = Lock()
 
 
 # ================= Dual-Sheet Marketing Rules Loader =================
@@ -224,23 +253,24 @@ def load_custom_seo(excel_path):
 
 
 # ================= HTTP Session Builder =================
-def create_session(for_html=False):
+def create_session(for_html=False, pool_size=None):
     session = requests.Session()
     session.trust_env = False
     session.headers.update(HTML_HEADERS if for_html else API_HEADERS)
 
+    effective_pool = pool_size or (max(MAX_WORKERS, IMAGE_WORKERS) + 4)
     retry_strategy = Retry(
         total=4,
         connect=4,
         read=4,
         backoff_factor=2,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET"],
+        allowed_methods=["HEAD", "GET"],
     )
     adapter = HTTPAdapter(
         max_retries=retry_strategy,
-        pool_connections=MAX_WORKERS + 4,
-        pool_maxsize=MAX_WORKERS + 4,
+        pool_connections=effective_pool,
+        pool_maxsize=effective_pool,
     )
     session.mount("https://", adapter)
     session.mount("http://", adapter)
@@ -285,6 +315,31 @@ def encode_image_url(url):
     parts = urlsplit(url)
     encoded_path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
     return urlunsplit((parts.scheme, parts.netloc, encoded_path, parts.query, parts.fragment))
+
+
+def is_invalid_image_url(url_or_path):
+    """Return True if URL/path is empty, a placeholder (e.g. imagenotAvailable), or a feature swatch."""
+    if not url_or_path:
+        return True
+    low = str(url_or_path).replace("\\", "/").strip().lower()
+    return any(pattern in low for pattern in INVALID_IMAGE_PATTERNS)
+
+
+def format_final_image_url(resolved_url, source):
+    """Wrap verified image URLs with wsrv.nl CDN and enforce >= 500x500 px on Thumbnail fallbacks."""
+    if not resolved_url or is_invalid_image_url(resolved_url):
+        return ""
+    if not USE_IMAGE_CDN:
+        return resolved_url
+
+    encoded_target = quote(resolved_url, safe="")
+    if source == "thumbnail":
+        return (
+            f"https://wsrv.nl/?url={encoded_target}"
+            f"&w={THUMBNAIL_FALLBACK_SIZE}&h={THUMBNAIL_FALLBACK_SIZE}"
+            f"&fit=contain&bg=ffffff&cbg=ffffff&output=jpg&q=85"
+        )
+    return f"https://wsrv.nl/?url={encoded_target}&bg=ffffff&output=jpg&q=85"
 
 
 def optimize_title_seo(raw_title, brand, category):
@@ -400,6 +455,54 @@ def save_cache(cache_data):
     os.replace(tmp_file, CACHE_FILE)
 
 
+def load_image_cache():
+    if not os.path.exists(IMAGE_CACHE_FILE):
+        return {}
+    try:
+        with open(IMAGE_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_image_cache(image_cache):
+    tmp_file = IMAGE_CACHE_FILE + ".tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(image_cache, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, IMAGE_CACHE_FILE)
+
+
+def needs_image_verification(entry, raw_src, today_date):
+    """Determine if a product image requires live verification (auto-invalidates placeholders & feature swatches)."""
+    if not isinstance(entry, dict):
+        return True
+    if entry.get("raw_src") != raw_src:
+        return True
+
+    source = entry.get("source", "")
+    resolved = entry.get("resolved_url", "")
+
+    # Auto-invalidate any previously cached placeholder (imagenotAvailable) or /Features/ swatch
+    if source != "missing" and is_invalid_image_url(resolved):
+        return True
+
+    checked_str = entry.get("checked_at", "")
+    try:
+        checked_dt = datetime.date.fromisoformat(checked_str)
+        age_days = (today_date - checked_dt).days
+    except Exception:
+        age_days = 9999
+
+    if source in ("popup", "medium", "scraped"):
+        return not bool(resolved)
+    if source == "thumbnail":
+        return age_days >= FALLBACK_RECHECK_DAYS or not bool(resolved)
+    if source == "missing":
+        return age_days >= MISSING_RECHECK_DAYS
+    return True
+
+
 # ================= Parsing Helpers =================
 def parse_float(text):
     if not text:
@@ -415,6 +518,16 @@ def extract_unquoted_attr(raw_html, attr_name, next_attrs):
     if m:
         return clean_text(m.group(1).strip().strip("'\""))
     return ""
+
+
+def ensure_product_detail_params(product_url):
+    """Guarantee cid and scid exist so ASP.NET does not redirect to productscategories.aspx."""
+    url = product_url
+    if "cid=" not in url.lower():
+        url += "&cid=0"
+    if "scid=" not in url.lower():
+        url += "&scid=0"
+    return url
 
 
 def parse_item_card(raw_html, all_brands_lower, selected_codes_lower, pid_cache):
@@ -459,10 +572,9 @@ def parse_item_card(raw_html, all_brands_lower, selected_codes_lower, pid_cache)
 
     img_tag = soup.select_one("img.ProductImage")
     img_src = img_tag.get("src", "").strip().replace("\\", "/") if img_tag else ""
-    if not img_src or "noimage" in img_src.lower():
+    if is_invalid_image_url(img_src):
         return {"skip_reason": "no_image"}
-    img_src_popup = re.sub(r"/Thumbnail/", "/Popup/", img_src, flags=re.IGNORECASE).lstrip("/")
-    image_link = encode_image_url(f"{BASE_URL}/{img_src_popup}")
+    raw_img_src = img_src.lstrip("/")
 
     price_tag = soup.select_one("span.Price")
     current_price = parse_float(price_tag.get_text(strip=True) if price_tag else "")
@@ -500,7 +612,8 @@ def parse_item_card(raw_html, all_brands_lower, selected_codes_lower, pid_cache)
         "title": opt_title,
         "description": opt_desc,
         "link": full_link,
-        "image_link": image_link,
+        "raw_img_src": raw_img_src,
+        "image_link": "",
         "availability": availability,
         "price": price_str,
         "sale_price": sale_price_str,
@@ -560,11 +673,7 @@ def fetch_all_products_from_api():
 
 # ================= Step 2: Fetch item_code from Full Product Detail URL =================
 def fetch_item_code_for_product(pid, product_url, session):
-    url = product_url
-    if "cid=" not in url.lower():
-        url += "&cid=0"
-    if "scid=" not in url.lower():
-        url += "&scid=0"
+    url = ensure_product_detail_params(product_url)
 
     try:
         resp = session.get(url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
@@ -620,6 +729,214 @@ def populate_missing_item_codes(products, pid_cache):
                     print(f"   [CACHE] Progress: {i}/{len(missing_items)} | Found: {fetched_count} | Not found: {failed_count}")
 
 
+# ================= Step 2.5: Image Verification, Scraping & Fallback =================
+def check_image_url_live(session, url):
+    """
+    Verify an image URL with a lightweight HEAD request (falling back to streamed GET).
+    Returns: 'ok', 'missing' (404/410/soft-404/empty/placeholder), or 'error' (transient timeout/5xx).
+    """
+    if is_invalid_image_url(url):
+        return "missing"
+
+    try:
+        resp = session.head(url, timeout=(CONNECT_TIMEOUT, IMAGE_HEAD_TIMEOUT), allow_redirects=True)
+        if resp.status_code in (403, 405, 501):
+            resp.close()
+            resp = session.get(url, timeout=(CONNECT_TIMEOUT, IMAGE_HEAD_TIMEOUT), stream=True, allow_redirects=True)
+
+        code = resp.status_code
+        final_url = getattr(resp, "url", "") or url
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        clen = resp.headers.get("Content-Length")
+        resp.close()
+
+        if is_invalid_image_url(final_url):
+            return "missing"
+
+        if code == 200:
+            if "text/html" in ctype:
+                return "missing"
+            if clen is not None and clen.isdigit() and int(clen) == 0:
+                return "missing"
+            return "ok"
+        if code in (404, 410):
+            return "missing"
+        return "error"
+    except requests.exceptions.RequestException:
+        return "error"
+
+
+def scrape_real_product_images(product_url, session):
+    """
+    Scrape actual high-resolution product image URLs from productsdetails.aspx
+    without guessing filename suffixes. Prioritizes Popup -> Medium -> Large -> og:image,
+    and strictly excludes placeholders (imagenotAvailable) and /Features/ color swatches.
+    """
+    url = ensure_product_detail_params(product_url)
+    try:
+        resp = session.get(url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+        if resp.status_code != 200 or "productscategories.aspx" in resp.url.lower():
+            return []
+    except requests.exceptions.RequestException:
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    raw_candidates = []
+
+    for meta in soup.select('meta[property="og:image"], meta[name="og:image"]'):
+        content = (meta.get("content") or "").strip()
+        if content:
+            raw_candidates.append(content)
+
+    for tag in soup.select("a[href*='imagesdb/Products'], img[src*='imagesdb/Products'], img[data-zoom-image*='imagesdb/Products']"):
+        for attr in ("data-zoom-image", "href", "src"):
+            val = (tag.get(attr) or "").strip()
+            if val and "imagesdb/products" in val.lower():
+                raw_candidates.append(val)
+
+    # Also capture direct Popup/Medium/Large paths embedded in inline scripts or attributes
+    for m in re.findall(r"imagesdb/Products/(?:Popup|Medium|Large)/[^\"'<>\\)]+\.(?:jpg|jpeg|png|webp)", resp.text, flags=re.IGNORECASE):
+        raw_candidates.append(m)
+
+    prioritized = []
+    seen = set()
+    for cand in raw_candidates:
+        c = cand.replace("\\", "/").strip()
+        c_low = c.lower()
+        if is_invalid_image_url(c) or "/thumbnail/" in c_low:
+            continue
+        full_url = encode_image_url(urljoin(f"{BASE_URL}/", c.lstrip("/")))
+        if full_url not in seen:
+            seen.add(full_url)
+            if "/popup/" in full_url.lower():
+                rank = 0
+            elif "/medium/" in full_url.lower():
+                rank = 1
+            else:
+                rank = 2
+            prioritized.append((rank, full_url))
+
+    prioritized.sort(key=lambda x: x[0])
+    return [u for _, u in prioritized]
+
+
+def resolve_single_product_image(pid, raw_img_src, product_url, session):
+    """
+    Resolve a verified live image URL in strict priority order:
+      1) Popup/ URL (converted from API Thumbnail path)
+      2) Medium/ URL (converted from API Thumbnail path)
+      3) Scraped high-res image from productsdetails.aspx (if 1 & 2 return 404)
+      4) Original Thumbnail/ URL (padded/upscaled via wsrv.nl to >= 500x500 px)
+      5) Mark as 'missing' if all paths return 404 or placeholder (excluded from feed)
+    """
+    def to_full_url(rel_path):
+        if rel_path.lower().startswith(("http://", "https://")):
+            return encode_image_url(rel_path)
+        return encode_image_url(f"{BASE_URL}/{rel_path.lstrip('/')}")
+
+    popup_rel = re.sub(r"/Thumbnail/", "/Popup/", raw_img_src, flags=re.IGNORECASE)
+    medium_rel = re.sub(r"/Thumbnail/", "/Medium/", raw_img_src, flags=re.IGNORECASE)
+
+    popup_url = to_full_url(popup_rel)
+    medium_url = to_full_url(medium_rel)
+    thumb_url = to_full_url(raw_img_src)
+
+    had_transient_error = False
+    checked_urls = set()
+
+    # 1. Check Popup/
+    checked_urls.add(popup_url)
+    st = check_image_url_live(session, popup_url)
+    if st == "ok":
+        return pid, raw_img_src, popup_url, "popup"
+    if st == "error":
+        had_transient_error = True
+
+    # 2. Check Medium/
+    if medium_url not in checked_urls:
+        checked_urls.add(medium_url)
+        st = check_image_url_live(session, medium_url)
+        if st == "ok":
+            return pid, raw_img_src, medium_url, "medium"
+        if st == "error":
+            had_transient_error = True
+
+    # 3. Scrape real high-res image from product detail page (handles renamed files like -2.jpg)
+    scraped_candidates = scrape_real_product_images(product_url, session)
+    for cand_url in scraped_candidates:
+        if cand_url in checked_urls:
+            continue
+        checked_urls.add(cand_url)
+        st = check_image_url_live(session, cand_url)
+        if st == "ok":
+            return pid, raw_img_src, cand_url, "scraped"
+        if st == "error":
+            had_transient_error = True
+
+    # 4. Fallback to original Thumbnail/ (covers legacy 2019-2021 products)
+    if thumb_url not in checked_urls:
+        checked_urls.add(thumb_url)
+        st = check_image_url_live(session, thumb_url)
+        if st == "ok":
+            return pid, raw_img_src, thumb_url, "thumbnail"
+        if st == "error":
+            had_transient_error = True
+
+    # Avoid poisoning cache as 'missing' if a transient network error occurred
+    if had_transient_error:
+        return pid, raw_img_src, "", "error"
+
+    return pid, raw_img_src, "", "missing"
+
+
+def verify_and_resolve_images(products, image_cache):
+    today_date = datetime.date.today()
+    today_str = today_date.isoformat()
+
+    to_verify = [
+        (p["pid"], p["raw_img_src"], p["link"])
+        for p in products
+        if needs_image_verification(image_cache.get(p["pid"]), p["raw_img_src"], today_date)
+    ]
+
+    print(
+        f"\n[Step 2.5] Image Verification: Total={len(products)} | "
+        f"Cached={len(products) - len(to_verify)} | To Verify={len(to_verify)}"
+    )
+
+    if not to_verify:
+        print("[OK] All product images are already verified in image_cache.json.")
+        return
+
+    session = create_session(for_html=True, pool_size=IMAGE_WORKERS + 4)
+    counts = {"popup": 0, "medium": 0, "scraped": 0, "thumbnail": 0, "missing": 0, "error": 0}
+
+    with ThreadPoolExecutor(max_workers=IMAGE_WORKERS) as executor:
+        futures = {
+            executor.submit(resolve_single_product_image, pid, raw_src, link, session): pid
+            for pid, raw_src, link in to_verify
+        }
+        for i, future in enumerate(as_completed(futures), start=1):
+            pid, raw_src, resolved_url, source = future.result()
+            with image_cache_lock:
+                counts[source] = counts.get(source, 0) + 1
+                if source != "error":
+                    image_cache[pid] = {
+                        "raw_src": raw_src,
+                        "resolved_url": resolved_url,
+                        "source": source,
+                        "checked_at": today_str,
+                    }
+                if i % SAVE_EVERY == 0 or i == len(to_verify):
+                    save_image_cache(image_cache)
+                    print(
+                        f"   [IMG CACHE] Progress: {i}/{len(to_verify)} | "
+                        f"Popup: {counts['popup']} | Medium: {counts['medium']} | "
+                        f"Scraped: {counts['scraped']} | ThumbFallback: {counts['thumbnail']} | "
+                        f"Missing(404): {counts['missing']} | NetErr: {counts['error']}"
+                    )
+
+
 # ================= Main Execution =================
 def main():
     start_time = time.time()
@@ -636,6 +953,7 @@ def main():
     print(f"[INIT] Layer 2 Custom SEO overrides loaded from '{CUSTOM_SEO_EXCEL}': {len(custom_seo_map)} entries")
 
     pid_cache = load_cache()
+    image_cache = load_image_cache()
     raw_items = fetch_all_products_from_api()
 
     parsed_products = []
@@ -663,9 +981,11 @@ def main():
         parsed_products.append(item)
 
     populate_missing_item_codes(parsed_products, pid_cache)
+    verify_and_resolve_images(parsed_products, image_cache)
 
     print("\n[Step 3] Generating final SEO-optimized CSV file...")
     final_rows = []
+    skipped_missing_rows = []
     seen_ids = set()
     matched_brands_lower = set()
     matched_codes_lower = set()
@@ -674,7 +994,9 @@ def main():
     custom_seo_applied = 0
     skipped_no_id = 0
     skipped_dup_id = 0
+    skipped_broken_img = 0
     discounted_count = 0
+    img_source_stats = {"popup": 0, "medium": 0, "scraped": 0, "thumbnail": 0}
 
     for p in parsed_products:
         item_code = pid_cache.get(p["pid"])
@@ -687,7 +1009,30 @@ def main():
         if id_key in seen_ids:
             skipped_dup_id += 1
             continue
+
+        img_entry = image_cache.get(p["pid"])
+        resolved_img = img_entry.get("resolved_url", "") if isinstance(img_entry, dict) else ""
+        if (
+            not img_entry
+            or img_entry.get("source") == "missing"
+            or is_invalid_image_url(resolved_img)
+        ):
+            skipped_broken_img += 1
+            skipped_missing_rows.append({
+                "pid": p["pid"],
+                "item_code": item_code,
+                "mpn": p["mpn"],
+                "brand": p["brand"],
+                "title": p["title"],
+                "raw_img_src": p["raw_img_src"],
+                "link": p["link"],
+            })
+            continue
+
         seen_ids.add(id_key)
+        img_source = img_entry.get("source", "popup")
+        img_source_stats[img_source] = img_source_stats.get(img_source, 0) + 1
+        final_image_link = format_final_image_url(resolved_img, img_source)
 
         if p["match_source"] == "all_brand":
             exported_from_all += 1
@@ -716,7 +1061,7 @@ def main():
             "title": final_title,
             "description": final_desc,
             "link": p["link"],
-            "image_link": p["image_link"],
+            "image_link": final_image_link,
             "availability": p["availability"],
             "price": p["price"],
             "sale_price": p["sale_price"],
@@ -731,26 +1076,37 @@ def main():
         writer.writeheader()
         writer.writerows(final_rows)
 
+    with open(SKIPPED_IMAGES_CSV, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=SKIPPED_IMAGES_COLUMNS)
+        writer.writeheader()
+        writer.writerows(skipped_missing_rows)
+
     missing_brands = [orig for low, orig in all_brands_map.items() if low not in matched_brands_lower]
     missing_codes = [orig for low, orig in selected_codes_map.items() if low not in matched_codes_lower]
 
     elapsed = time.time() - start_time
     print("\n================ FINAL REPORT ================")
-    print(f"Rules File                 : {RULES_EXCEL}")
-    print(f"Custom SEO File            : {CUSTOM_SEO_EXCEL} (Applied: {custom_seo_applied})")
-    print(f"Matched 'all' Brands       : {len(matched_brands_lower)} / {len(all_brands_lower)}")
-    print(f"Matched Sheet2 Codes       : {len(matched_codes_lower)} / {len(selected_codes_lower)}")
-    print(f"Exported from 'all' Brands : {exported_from_all}")
-    print(f"Exported from Sheet2 Codes : {exported_from_codes}")
-    print(f"Total Exported Items       : {len(final_rows)}")
-    print(f"Discounted Items           : {discounted_count}")
-    print(f"Skipped (Not in Rules)     : {skipped_rules}")
-    print(f"Skipped (Zero Price)       : {skipped_zero_price}")
-    print(f"Skipped (No Image)         : {skipped_no_image}")
-    print(f"Skipped (No item_code)     : {skipped_no_id}")
-    print(f"Skipped (Duplicate ID)     : {skipped_dup_id}")
-    print(f"Output File                : {OUTPUT_CSV}")
-    print(f"Elapsed Time               : {elapsed / 60:.1f} min")
+    print(f"Rules File                   : {RULES_EXCEL}")
+    print(f"Custom SEO File              : {CUSTOM_SEO_EXCEL} (Applied: {custom_seo_applied})")
+    print(f"Matched 'all' Brands         : {len(matched_brands_lower)} / {len(all_brands_lower)}")
+    print(f"Matched Sheet2 Codes         : {len(matched_codes_lower)} / {len(selected_codes_lower)}")
+    print(f"Exported from 'all' Brands   : {exported_from_all}")
+    print(f"Exported from Sheet2 Codes   : {exported_from_codes}")
+    print(f"Total Exported Items         : {len(final_rows)}")
+    print(f"Discounted Items             : {discounted_count}")
+    print(f"Image CDN (wsrv.nl) Enabled  : {USE_IMAGE_CDN}")
+    print(f"  - Popup Images             : {img_source_stats.get('popup', 0)}")
+    print(f"  - Medium Fallback Images   : {img_source_stats.get('medium', 0)}")
+    print(f"  - Scraped Page Images      : {img_source_stats.get('scraped', 0)}")
+    print(f"  - Thumbnail Fallback (800p): {img_source_stats.get('thumbnail', 0)}")
+    print(f"Skipped (Not in Rules)       : {skipped_rules}")
+    print(f"Skipped (Zero Price)         : {skipped_zero_price}")
+    print(f"Skipped (No Image Tag)       : {skipped_no_image}")
+    print(f"Skipped (Broken 404 Image)   : {skipped_broken_img} -> {SKIPPED_IMAGES_CSV}")
+    print(f"Skipped (No item_code)       : {skipped_no_id}")
+    print(f"Skipped (Duplicate ID)       : {skipped_dup_id}")
+    print(f"Output File                  : {OUTPUT_CSV}")
+    print(f"Elapsed Time                 : {elapsed / 60:.1f} min")
     if missing_brands:
         print(f"[WARN] 'all' brands with 0 active items: {', '.join(missing_brands)}")
     if missing_codes:
