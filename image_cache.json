@@ -38380,5 +38380,11 @@
     "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/RYNCF25BS1695.jpg",
     "source": "popup",
     "checked_at": "2026-12-24"
+  },
+  "7740": {
+    "raw_src": "imagesdb/Products/Thumbnail/SCM49.JPG",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/SCM49-2.jpg",
+    "source": "scraped",
+    "checked_at": "2026-12-26"
   }
 }
