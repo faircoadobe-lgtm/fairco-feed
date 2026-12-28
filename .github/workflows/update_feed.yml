@@ -27,12 +27,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas openpyxl requests beautifulsoup4 lxml
 
-      - name: Run generate.py
+      - name: Run generate.py (Full Meta Feed)
         run: python generate.py
 
-      - name: Commit and push updated feed
+      - name: Run build_google_feed.py (Batched Google Feed)
+        run: python build_google_feed.py
+
+      - name: Commit and push updated feeds
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add fairco_google_meta_feed.csv pid_cache.json image_cache.json skipped_missing_images.csv
-          git diff --staged --quiet || (git commit -m "Auto-update Fairco product feed" && git push)
+          git add fairco_google_meta_feed.csv fairco_google_feed.csv pid_cache.json image_cache.json skipped_missing_images.csv google_priority_ids.json
+          git diff --staged --quiet || (git commit -m "Auto-update Fairco Meta & Google product feeds" && git push)
