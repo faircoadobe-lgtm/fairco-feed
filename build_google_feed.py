@@ -11,7 +11,7 @@ PRIORITY_FILE = "google_priority_ids.json"       # Fixed eligible base + priorit
 
 START_DATE = "2026-12-28"   # Rollout start date (YYYY-MM-DD)
 INITIAL_EXTRA = 400         # New products added on Day 0 on top of the eligible base
-BATCH_STEP = 400            # Additional products added per interval
+BATCH_STEP = 0              # Paused (0 = freeze at eligible base + INITIAL_EXTRA; change to e.g. 200 to resume)
 STEP_EVERY_DAYS = 3         # Interval in days between automatic batch expansions
 ENABLE_FULL_CATALOG = False # Set to True anytime to bypass batching and export 100% of products
 
@@ -31,6 +31,8 @@ def calculate_extra_quota(today_date):
     """Compute how many extra (non-base) products are unlocked on today_date."""
     start_dt = datetime.date.fromisoformat(START_DATE)
     elapsed_days = max(0, (today_date - start_dt).days)
+    if BATCH_STEP <= 0:
+        return INITIAL_EXTRA, elapsed_days, 0
     steps = elapsed_days // max(1, STEP_EVERY_DAYS)
     return INITIAL_EXTRA + (steps * BATCH_STEP), elapsed_days, steps
 
@@ -90,10 +92,12 @@ def build_google_feed(today_date=None):
         print(f"Extra Quota Unlocked    : {len(unlocked_extra)} / {extra_quota} (Pool: {len(expansion_pool)})")
         print(f"Google Feed Exported    : {len(selected_rows)} products -> {OUTPUT_GOOGLE_CSV}")
         print(f"Remaining in Queue      : {remaining} products")
-        if remaining > 0:
-            print(f"Next Auto-Expansion     : +{BATCH_STEP} products in {next_step_in} day(s)")
-        else:
+        if remaining == 0:
             print("Status                  : 100% of catalog unlocked!")
+        elif BATCH_STEP <= 0:
+            print("Status                  : Auto-expansion PAUSED (BATCH_STEP = 0)")
+        else:
+            print(f"Next Auto-Expansion     : +{BATCH_STEP} products in {next_step_in} day(s)")
         print("==========================================================\n")
 
     with open(OUTPUT_GOOGLE_CSV, "w", encoding="utf-8-sig", newline="") as f:
