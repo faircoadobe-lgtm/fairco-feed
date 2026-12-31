@@ -40,6 +40,12 @@ IMAGE_CACHE_FILE = "image_cache.json"             # Permanent PID -> verified im
 OUTPUT_CSV = "fairco_google_meta_feed.csv"        # Final cleaned, filtered & SEO-optimized feed
 SKIPPED_IMAGES_CSV = "skipped_missing_images.csv" # Log of products excluded due to 404 or placeholder images
 
+# Safety Guard & Smart Retry Settings (prevent wiping/overwriting feeds on server timeouts)
+MIN_EXPORT_ITEMS = 1000          # Abort without overwriting OUTPUT_CSV if exported items < this threshold
+MIN_API_COMPLETION_RATIO = 0.80  # Abort if API fetch stops early with < 80% of totalCount
+API_MAX_ATTEMPTS = 3             # Total API fetch attempts before aborting (1 initial + 2 retries)
+API_RETRY_DELAYS = [300, 600]    # Wait times in seconds before retry #2 (5 min) and retry #3 (10 min)
+
 # Image Verification & Cloudflare CDN (wsrv.nl) Settings
 USE_IMAGE_CDN = True             # Route verified URLs through wsrv.nl to avoid IIS crawl-burst throttling
 THUMBNAIL_FALLBACK_SIZE = 800    # Pad/upscale Thumbnail fallbacks to 800x800 white-bg (>= 500x500 GMC 2027 rule)
@@ -624,15 +630,16 @@ def parse_item_card(raw_html, all_brands_lower, selected_codes_lower, pid_cache)
     }
 
 
-# ================= Step 1: Fetch All Products from API =================
-def fetch_all_products_from_api():
+# ================= Step 1: Fetch All Products from API (with Smart Retry) =================
+def _fetch_products_single_attempt(attempt_num):
     session = create_session(for_html=False)
 
     all_items = []
     page = 1
     total_count = None
+    api_failed = False
 
-    print("[Step 1] Fetching products from ProductsApi.ashx (IPv4 mode)...")
+    print(f"[Step 1] Attempt {attempt_num}/{API_MAX_ATTEMPTS}: Fetching products from ProductsApi.ashx (IPv4 mode)...")
     while True:
         params = {
             "scid": "",
@@ -648,7 +655,8 @@ def fetch_all_products_from_api():
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
-            print(f"[FATAL] Batch {page} failed after retries: {e}")
+            print(f"[ERROR] Attempt {attempt_num} - Batch {page} failed after HTTP retries: {e}")
+            api_failed = True
             break
 
         if total_count is None:
@@ -668,7 +676,48 @@ def fetch_all_products_from_api():
         page += 1
         time.sleep(0.5)
 
-    return all_items
+    return all_items, total_count, api_failed
+
+
+def fetch_all_products_from_api():
+    last_items = []
+    last_total = None
+
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        all_items, total_count, api_failed = _fetch_products_single_attempt(attempt)
+        last_items = all_items
+        last_total = total_count
+
+        min_required = int(total_count * MIN_API_COMPLETION_RATIO) if total_count else 1
+        is_complete_enough = bool(all_items) and (
+            (not api_failed) or (total_count and len(all_items) >= min_required)
+        )
+
+        if is_complete_enough:
+            if api_failed:
+                print(
+                    f"[WARN] Attempt {attempt} stopped early ({len(all_items)} / {total_count}), "
+                    f"above {int(MIN_API_COMPLETION_RATIO * 100)}% safety threshold — continuing."
+                )
+            return all_items
+
+        print(
+            f"[WARN] Attempt {attempt}/{API_MAX_ATTEMPTS} incomplete "
+            f"({len(all_items)} / {total_count or '?'} products)."
+        )
+
+        if attempt < API_MAX_ATTEMPTS:
+            delay_sec = API_RETRY_DELAYS[min(attempt - 1, len(API_RETRY_DELAYS) - 1)]
+            delay_min = delay_sec / 60
+            print(f"[RETRY] Waiting {delay_min:.0f} minute(s) ({delay_sec}s) before attempt {attempt + 1}/{API_MAX_ATTEMPTS}...")
+            time.sleep(delay_sec)
+
+    print(
+        f"[SAFETY GUARD] All {API_MAX_ATTEMPTS} API fetch attempts failed/incomplete "
+        f"(last attempt: {len(last_items)} / {last_total or '?'}). "
+        f"Aborting WITHOUT overwriting '{OUTPUT_CSV}' so the existing feed remains intact."
+    )
+    sys.exit(1)
 
 
 # ================= Step 2: Fetch item_code from Full Product Detail URL =================
@@ -1071,15 +1120,27 @@ def main():
             "product_type": p["product_type"],
         })
 
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
+    # Safety Guard: Never overwrite OUTPUT_CSV with an abnormally small or empty dataset
+    if len(final_rows) < MIN_EXPORT_ITEMS:
+        print(
+            f"[SAFETY GUARD] Exported items ({len(final_rows)}) is below minimum threshold ({MIN_EXPORT_ITEMS}). "
+            f"Aborting WITHOUT overwriting '{OUTPUT_CSV}' so the existing feed remains intact."
+        )
+        sys.exit(1)
+
+    tmp_output = OUTPUT_CSV + ".tmp"
+    with open(tmp_output, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(final_rows)
+    os.replace(tmp_output, OUTPUT_CSV)
 
-    with open(SKIPPED_IMAGES_CSV, "w", newline="", encoding="utf-8-sig") as f:
+    tmp_skipped = SKIPPED_IMAGES_CSV + ".tmp"
+    with open(tmp_skipped, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=SKIPPED_IMAGES_COLUMNS)
         writer.writeheader()
         writer.writerows(skipped_missing_rows)
+    os.replace(tmp_skipped, SKIPPED_IMAGES_CSV)
 
     missing_brands = [orig for low, orig in all_brands_map.items() if low not in matched_brands_lower]
     missing_codes = [orig for low, orig in selected_codes_map.items() if low not in matched_codes_lower]

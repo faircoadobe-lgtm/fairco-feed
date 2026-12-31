@@ -15,6 +15,10 @@ BATCH_STEP = 0              # Paused (0 = freeze at eligible base + INITIAL_EXTR
 STEP_EVERY_DAYS = 3         # Interval in days between automatic batch expansions
 ENABLE_FULL_CATALOG = False # Set to True anytime to bypass batching and export 100% of products
 
+# Safety Guard Settings (prevent wiping Google feed if input CSV is empty or abnormally small)
+MIN_INPUT_ITEMS = 1000      # Abort if fairco_google_meta_feed.csv has fewer than this many products
+MIN_GOOGLE_ITEMS = 500      # Abort if selected Google feed has fewer than this many products
+
 
 def load_priority_data(path):
     if not os.path.exists(path):
@@ -52,6 +56,14 @@ def build_google_feed(today_date=None):
 
     if not fieldnames:
         print(f"[FATAL] Input feed '{INPUT_FULL_CSV}' has no header columns.")
+        sys.exit(1)
+
+    # Safety Guard 1: Protect against empty/corrupted full feed
+    if len(all_rows) < MIN_INPUT_ITEMS:
+        print(
+            f"[SAFETY GUARD] Input feed '{INPUT_FULL_CSV}' has only {len(all_rows)} products "
+            f"(minimum required: {MIN_INPUT_ITEMS}). Aborting WITHOUT overwriting '{OUTPUT_GOOGLE_CSV}'."
+        )
         sys.exit(1)
 
     if ENABLE_FULL_CATALOG:
@@ -100,10 +112,20 @@ def build_google_feed(today_date=None):
             print(f"Next Auto-Expansion     : +{BATCH_STEP} products in {next_step_in} day(s)")
         print("==========================================================\n")
 
-    with open(OUTPUT_GOOGLE_CSV, "w", encoding="utf-8-sig", newline="") as f:
+    # Safety Guard 2: Never overwrite OUTPUT_GOOGLE_CSV with an abnormally small dataset
+    if len(selected_rows) < MIN_GOOGLE_ITEMS:
+        print(
+            f"[SAFETY GUARD] Selected Google feed has only {len(selected_rows)} products "
+            f"(minimum required: {MIN_GOOGLE_ITEMS}). Aborting WITHOUT overwriting '{OUTPUT_GOOGLE_CSV}'."
+        )
+        sys.exit(1)
+
+    tmp_output = OUTPUT_GOOGLE_CSV + ".tmp"
+    with open(tmp_output, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(selected_rows)
+    os.replace(tmp_output, OUTPUT_GOOGLE_CSV)
 
     return len(selected_rows)
 
