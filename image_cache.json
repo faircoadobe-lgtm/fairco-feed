@@ -38386,5 +38386,77 @@
     "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/SCM49-2.jpg",
     "source": "scraped",
     "checked_at": "2026-12-26"
+  },
+  "1205": {
+    "raw_src": "imagesdb/Products/Thumbnail/EVA060.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/EVA060.jpg",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "41349": {
+    "raw_src": "imagesdb/Products/Thumbnail/M&GASC99365.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/M&GASC99365.jpg",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "48833": {
+    "raw_src": "imagesdb/Products/Thumbnail/M&GAPMT3330.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/M&GAPMT3330.jpg",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "14186": {
+    "raw_src": "imagesdb/Products/Thumbnail/22bs046.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/22bs046.jpg",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "48834": {
+    "raw_src": "imagesdb/Products/Thumbnail/M&GAPMT3331.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/M&GAPMT3331.jpg",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "17242": {
+    "raw_src": "imagesdb/Products/Thumbnail/RYNCV23BS444.png",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/RYNCV23BS444.png",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "32361": {
+    "raw_src": "imagesdb/Products/Thumbnail/RYNMD24BS512.JPG",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/RYNMD24BS512.JPG",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "44324": {
+    "raw_src": "imagesdb/Products/Thumbnail/RYNPM26BS037.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/RYNPM26BS037.jpg",
+    "source": "popup",
+    "checked_at": "2027-01-01"
+  },
+  "1262": {
+    "raw_src": "imagesdb/Products/Thumbnail/ZA8012.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/ZA8012%20(2).jpg",
+    "source": "scraped",
+    "checked_at": "2027-01-01"
+  },
+  "2366": {
+    "raw_src": "imagesdb/Products/Thumbnail/DSTDFCP.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Thumbnail/DSTDFCP.jpg",
+    "source": "thumbnail",
+    "checked_at": "2027-01-01"
+  },
+  "6537": {
+    "raw_src": "imagesdb/Products/Thumbnail/18bs280.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/18bs280-2.jpg",
+    "source": "scraped",
+    "checked_at": "2027-01-01"
+  },
+  "1275": {
+    "raw_src": "imagesdb/Products/Thumbnail/ZA6066.jpg",
+    "resolved_url": "https://www.faircointl.com/imagesdb/Products/Popup/ZA6066%20(2).jpg",
+    "source": "scraped",
+    "checked_at": "2027-01-01"
   }
 }
